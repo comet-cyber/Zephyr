@@ -79,4 +79,5 @@ target_sources(app PRIVATE
     src/main.c
     src/wifi_firmware_flash.c
     src/wifi_resources.c
+    src/my_wifi_service.c
 )
