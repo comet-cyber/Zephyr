@@ -20,7 +20,7 @@ index 4066c372926..6a046ce8a46 100644
  	bool "Custom CYW43xx device/module"
  	help
 diff --git a/drivers/wifi/infineon/airoc_wifi.c b/drivers/wifi/infineon/airoc_wifi.c
-index 447ab9e9093..bce1f0f0307 100644
+index 447ab9e9093..e152492cd55 100644
 --- a/drivers/wifi/infineon/airoc_wifi.c
 +++ b/drivers/wifi/infineon/airoc_wifi.c
 @@ -72,6 +72,10 @@ static uint16_t ap_event_handler_index = 0xFF;
@@ -34,7 +34,7 @@ index 447ab9e9093..bce1f0f0307 100644
  
  static whd_interface_t airoc_if;
  static whd_interface_t airoc_sta_if;
-@@ -147,11 +151,51 @@ static struct k_thread airoc_wifi_event_thread;
+@@ -147,11 +151,49 @@ static struct k_thread airoc_wifi_event_thread;
  /*
   * AIROC Wi-Fi helper functions
   */
@@ -71,22 +71,20 @@ index 447ab9e9093..bce1f0f0307 100644
 +}
 +
 +#if defined(CONFIG_AIROC_WIFI_AP_STA_MODE)
-+/* 底层驱动辅助函数：基于 STA MAC 派生唯一的单播本地管理地址作为 SoftAP MAC */
++/* 底层驱动辅助函数：按 WHD whd_wifi_set_mac_address 规则翻转 bit1 生成 SoftAP MAC，
++ * 确保 Zephyr AP net_if 与 WHD 固件实际生效的 AP MAC 完全一致。
++ */
 +static void airoc_derive_ap_mac(const uint8_t sta_mac[6], uint8_t ap_mac[6])
 +{
 +	memcpy(ap_mac, sta_mac, 6);
-+	/* 清除多播位(bit0)并置位本地管理位(bit1) */
-+	ap_mac[0] = (ap_mac[0] & (uint8_t)~0x01U) | 0x02U;
-+	if (memcmp(ap_mac, sta_mac, 6) == 0) {
-+		ap_mac[5] ^= 0x01U;
-+	}
++	ap_mac[0] ^= 0x02U;
 +}
 +#endif
 +
  static void airoc_wifi_scan_cb_search(whd_scan_result_t **result_ptr, void *user_data,
  				      whd_scan_status_t status)
  {
-@@ -447,17 +491,22 @@ static whd_result_t airoc_wifi_buffer_add_remove_at_front(whd_buffer_t *buffer,
+@@ -447,17 +489,22 @@ static whd_result_t airoc_wifi_buffer_add_remove_at_front(whd_buffer_t *buffer,
  	return WHD_SUCCESS;
  }
  
@@ -113,7 +111,7 @@ index 447ab9e9093..bce1f0f0307 100644
  	}
  
  	/* Allocate Network Buffer from pool with Packet Length + Data Header */
-@@ -470,11 +519,27 @@ static int airoc_mgmt_send(const struct device *dev, struct net_pkt *pkt)
+@@ -470,11 +517,27 @@ static int airoc_mgmt_send(const struct device *dev, struct net_pkt *pkt)
  	/* Reserve the buffer Headroom for WHD Data header */
  	net_buf_reserve(buf, sizeof(data_header_t));
  
@@ -142,7 +140,7 @@ index 447ab9e9093..bce1f0f0307 100644
  	if (ret != CY_RSLT_SUCCESS) {
  		LOG_ERR("whd_network_send_ethernet_data failed");
  		/* WHD does not consume the buffer on a synchronous failure, so
-@@ -495,16 +560,24 @@ static int airoc_mgmt_send(const struct device *dev, struct net_pkt *pkt)
+@@ -495,16 +558,24 @@ static int airoc_mgmt_send(const struct device *dev, struct net_pkt *pkt)
  	return 0;
  }
  
@@ -161,15 +159,15 @@ index 447ab9e9093..bce1f0f0307 100644
 +		target_iface = airoc_wifi_iface_ap;
 +	}
 +#endif
-+
-+	if ((target_iface != NULL) && net_if_flag_is_set(target_iface, NET_IF_UP)) {
  
 -		pkt = net_pkt_rx_alloc_with_buffer(airoc_wifi_iface, len, NET_AF_UNSPEC, 0,
++	if ((target_iface != NULL) && net_if_flag_is_set(target_iface, NET_IF_UP)) {
++
 +		pkt = net_pkt_rx_alloc_with_buffer(target_iface, len, NET_AF_UNSPEC, 0,
  						   K_NO_WAIT);
  
  		if (pkt != NULL) {
-@@ -513,7 +586,7 @@ static void airoc_wifi_network_process_ethernet_data(whd_interface_t interface,
+@@ -513,7 +584,7 @@ static void airoc_wifi_network_process_ethernet_data(whd_interface_t interface,
  				net_pkt_unref_flag = true;
  			}
  
@@ -178,7 +176,7 @@ index 447ab9e9093..bce1f0f0307 100644
  				LOG_ERR("Failed to push received data");
  				net_pkt_unref_flag = true;
  			}
-@@ -545,21 +618,25 @@ static enum ethernet_hw_caps airoc_get_capabilities(const struct device *dev __u
+@@ -545,21 +616,25 @@ static enum ethernet_hw_caps airoc_get_capabilities(const struct device *dev __u
  }
  
  static int airoc_set_config(const struct device *dev __unused,
@@ -207,7 +205,7 @@ index 447ab9e9093..bce1f0f0307 100644
  		}
  		return 0;
  	default:
-@@ -798,17 +875,52 @@ static void airoc_event_task(void)
+@@ -798,17 +873,52 @@ static void airoc_event_task(void)
  		}
  #endif
  #endif
@@ -269,7 +267,7 @@ index 447ab9e9093..bce1f0f0307 100644
  		}
  		if (airoc_event.whd_event_data) {
  			if (airoc_event.whd_event_data->event_header) {
-@@ -822,15 +934,55 @@ static void airoc_event_task(void)
+@@ -822,15 +932,55 @@ static void airoc_event_task(void)
  	}
  }
  
@@ -326,7 +324,7 @@ index 447ab9e9093..bce1f0f0307 100644
  	wifi_nm_register_mgd_type_iface(wifi_nm_get_instance("wifi_supplicant"), WIFI_TYPE_STA,
  					iface);
  #endif
-@@ -897,6 +1049,7 @@ static bool is_invalid_security(int security, uint8_t psk_length)
+@@ -897,6 +1047,7 @@ static bool is_invalid_security(int security, uint8_t psk_length)
  	return ((security == WIFI_SECURITY_TYPE_NONE) && (psk_length > 0));
  }
  
@@ -334,7 +332,7 @@ index 447ab9e9093..bce1f0f0307 100644
  static int airoc_mgmt_connect(const struct device *dev,
  			      struct net_if *iface,
  			      struct wifi_connect_req_params *params)
-@@ -910,6 +1063,13 @@ static int airoc_mgmt_connect(const struct device *dev,
+@@ -910,6 +1061,13 @@ static int airoc_mgmt_connect(const struct device *dev,
  	const uint8_t *security_key;
  	uint8_t key_length;
  
@@ -348,7 +346,7 @@ index 447ab9e9093..bce1f0f0307 100644
  	if (k_sem_take(&data->sema_common, K_MSEC(AIROC_WIFI_WAIT_SEMA_MS)) != 0) {
  		return -EAGAIN;
  	}
-@@ -920,11 +1080,13 @@ static int airoc_mgmt_connect(const struct device *dev,
+@@ -920,11 +1078,13 @@ static int airoc_mgmt_connect(const struct device *dev,
  		goto error;
  	}
  
@@ -362,7 +360,7 @@ index 447ab9e9093..bce1f0f0307 100644
  
  	usr_result.SSID.length = params->ssid_length;
  	memcpy(usr_result.SSID.value, params->ssid, params->ssid_length);
-@@ -997,11 +1159,19 @@ error:
+@@ -997,11 +1157,19 @@ error:
  	return ret;
  }
  
@@ -382,7 +380,7 @@ index 447ab9e9093..bce1f0f0307 100644
  	if (k_sem_take(&data->sema_common, K_MSEC(AIROC_WIFI_WAIT_SEMA_MS)) != 0) {
  		return -EAGAIN;
  	}
-@@ -1052,6 +1222,7 @@ static void *airoc_wifi_ap_link_events_handler(whd_interface_t ifp,
+@@ -1052,6 +1220,7 @@ static void *airoc_wifi_ap_link_events_handler(whd_interface_t ifp,
  	return NULL;
  }
  
@@ -390,7 +388,7 @@ index 447ab9e9093..bce1f0f0307 100644
  static int airoc_mgmt_ap_enable(const struct device *dev,
  				struct net_if *iface,
  				struct wifi_connect_req_params *params)
-@@ -1060,17 +1231,27 @@ static int airoc_mgmt_ap_enable(const struct device *dev,
+@@ -1060,17 +1229,27 @@ static int airoc_mgmt_ap_enable(const struct device *dev,
  	whd_security_t security;
  	whd_ssid_t ssid;
  	uint16_t chanspec;
@@ -418,23 +416,17 @@ index 447ab9e9093..bce1f0f0307 100644
  
  	if (data->is_ap_up) {
  		LOG_ERR("Already AP is on - first disable");
-@@ -1079,7 +1260,14 @@ static int airoc_mgmt_ap_enable(const struct device *dev,
+@@ -1079,6 +1258,9 @@ static int airoc_mgmt_ap_enable(const struct device *dev,
  	}
  
  	if (!data->second_interface_init) {
--		if (whd_add_secondary_interface(data->whd_drv, NULL, &airoc_ap_if) !=
-+		whd_mac_t *ap_mac_ptr = NULL;
-+#if defined(CONFIG_AIROC_WIFI_AP_STA_MODE)
-+		whd_mac_t ap_mac;
-+
-+		memcpy(ap_mac.octet, data->ap_mac_addr, sizeof(ap_mac.octet));
-+		ap_mac_ptr = &ap_mac;
-+#endif
-+		if (whd_add_secondary_interface(data->whd_drv, ap_mac_ptr, &airoc_ap_if) !=
++		/* 传入 NULL 让 WHD 在 whd_wifi_init_ap() 中读取 STA MAC 并自动翻转 bit1，
++		 * 与 airoc_derive_ap_mac() 保持一致，避免 bit1 被二次翻转回 STA MAC。
++		 */
+ 		if (whd_add_secondary_interface(data->whd_drv, NULL, &airoc_ap_if) !=
  		    CY_RSLT_SUCCESS) {
  			LOG_ERR("Error Unable to bring up the whd secondary interface");
- 			ret = -EAGAIN;
-@@ -1091,17 +1279,35 @@ static int airoc_mgmt_ap_enable(const struct device *dev,
+@@ -1091,34 +1273,36 @@ static int airoc_mgmt_ap_enable(const struct device *dev,
  	ssid.length = params->ssid_length;
  	memcpy(ssid.value, params->ssid, ssid.length);
  
@@ -459,23 +451,42 @@ index 447ab9e9093..bce1f0f0307 100644
  	/* make sure to set valid channels for 2G and 5G:
  	 * - 2G channels from 1 to 11,
  	 * - 5G channels from 36 to 165
++	 * 注意：whd_wifi_init_ap() 内部会调用 CH20MHZ_CHSPEC(chanspec)，
++	 * 该宏通过 (chspec <= CH_MAX_2G_CHANNEL) 判定 2G/5G 频段，
++	 * 因此这里必须传入纯信道号，不能预先 OR CHANSPEC_BW/BAND 掩码。
  	 */
 -	if ((params->channel > 0) && (params->channel < 12)) {
 -		chanspec = params->channel | GET_C_VAR(airoc_ap_if->whd_driver, CHANSPEC_BAND_2G);
 -	} else if ((params->channel > 35) && (params->channel < 166)) {
 -		chanspec = params->channel | GET_C_VAR(airoc_ap_if->whd_driver, CHANSPEC_BAND_5G);
-+	if ((channel > 0) && (channel < 12)) {
-+		chanspec = channel | GET_C_VAR(airoc_ap_if->whd_driver, CHANSPEC_BAND_2G);
-+	} else if ((channel > 35) && (channel < 166)) {
-+		chanspec = channel | GET_C_VAR(airoc_ap_if->whd_driver, CHANSPEC_BAND_5G);
++	if (((channel > 0) && (channel < 12)) || ((channel > 35) && (channel < 166))) {
++		chanspec = channel;
  	} else {
- 		chanspec = 1 | GET_C_VAR(airoc_ap_if->whd_driver, CHANSPEC_BAND_2G);
+-		chanspec = 1 | GET_C_VAR(airoc_ap_if->whd_driver, CHANSPEC_BAND_2G);
 -		LOG_WRN("Discard of setting unsupported channel: %u (will set 1)", params->channel);
+-	}
+-
+-	switch (params->bandwidth) {
+-	case WIFI_FREQ_BANDWIDTH_20MHZ:
+-		chanspec |= GET_C_VAR(airoc_ap_if->whd_driver, CHANSPEC_BW_20);
+-		break;
+-	case WIFI_FREQ_BANDWIDTH_40MHZ:
+-		chanspec |= GET_C_VAR(airoc_ap_if->whd_driver, CHANSPEC_BW_40);
+-		break;
+-	case WIFI_FREQ_BANDWIDTH_80MHZ:
+-		chanspec |= GET_C_VAR(airoc_ap_if->whd_driver, CHANSPEC_BW_80);
+-		break;
+-	default:
+-		chanspec |= GET_C_VAR(airoc_ap_if->whd_driver, CHANSPEC_BW_20);
+-		LOG_WRN("Discard of setting unsupported bandwidth: %u (will set 20MHz)",
+-			params->bandwidth);
+-		break;
++		chanspec = 1;
 +		LOG_WRN("Discard of setting unsupported channel: %u (will set 1)", channel);
  	}
  
- 	switch (params->bandwidth) {
-@@ -1132,6 +1338,7 @@ static int airoc_mgmt_ap_enable(const struct device *dev,
+ 	switch (params->security) {
+@@ -1132,6 +1316,7 @@ static int airoc_mgmt_ap_enable(const struct device *dev,
  		security = WHD_SECURITY_WPA3_SAE;
  		break;
  	default:
@@ -483,7 +494,7 @@ index 447ab9e9093..bce1f0f0307 100644
  		goto error;
  	}
  
-@@ -1158,10 +1365,13 @@ static int airoc_mgmt_ap_enable(const struct device *dev,
+@@ -1158,10 +1343,13 @@ static int airoc_mgmt_ap_enable(const struct device *dev,
  	}
  
  	data->is_ap_up = true;
@@ -498,7 +509,7 @@ index 447ab9e9093..bce1f0f0307 100644
  	k_sem_give(&data->sema_common);
  	return ret;
  }
-@@ -1190,15 +1400,28 @@ static int airoc_mgmt_wifi_stats(const struct device *dev,
+@@ -1190,15 +1378,28 @@ static int airoc_mgmt_wifi_stats(const struct device *dev,
  }
  #endif
  
@@ -527,7 +538,7 @@ index 447ab9e9093..bce1f0f0307 100644
  	if (whd_wifi_deregister_event_handler(airoc_ap_if, ap_event_handler_index)) {
  		LOG_ERR("Can't whd_wifi_deregister_event_handler");
  	}
-@@ -1206,12 +1429,17 @@ static int airoc_mgmt_ap_disable(const struct device *dev, struct net_if *iface)
+@@ -1206,12 +1407,17 @@ static int airoc_mgmt_ap_disable(const struct device *dev, struct net_if *iface)
  	whd_ret = whd_wifi_stop_ap(airoc_ap_if);
  	if (whd_ret == CY_RSLT_SUCCESS) {
  		data->is_ap_up = false;
@@ -545,7 +556,7 @@ index 447ab9e9093..bce1f0f0307 100644
  	k_sem_give(&data->sema_common);
  
  	if (whd_ret != CY_RSLT_SUCCESS) {
-@@ -1221,26 +1449,40 @@ static int airoc_mgmt_ap_disable(const struct device *dev, struct net_if *iface)
+@@ -1221,26 +1427,40 @@ static int airoc_mgmt_ap_disable(const struct device *dev, struct net_if *iface)
  	return 0;
  }
  
@@ -591,7 +602,7 @@ index 447ab9e9093..bce1f0f0307 100644
  
  	if (join_status == WHD_SUCCESS) {
  		status->state = WIFI_STATE_COMPLETED;
-@@ -1252,12 +1494,12 @@ static int airoc_iface_status(const struct device *dev,
+@@ -1252,12 +1472,12 @@ static int airoc_iface_status(const struct device *dev,
  		status->state = WIFI_STATE_DISCONNECTED;
  	}
  
@@ -606,7 +617,7 @@ index 447ab9e9093..bce1f0f0307 100644
  
  		status->band = (status->channel <= CH_MAX_2G_CHANNEL) ? WIFI_FREQ_BAND_2_4_GHZ
  								      : WIFI_FREQ_BAND_5_GHZ;
-@@ -1275,7 +1517,7 @@ static int airoc_iface_status(const struct device *dev,
+@@ -1275,7 +1495,7 @@ static int airoc_iface_status(const struct device *dev,
  		status->twt_capable = false;
  	}
  
@@ -615,7 +626,7 @@ index 447ab9e9093..bce1f0f0307 100644
  	status->current_phy_tx_rate = wpa_data_rate_value;
  
  	/* Unbelievably, this appears to be the only way to determine the phy mode with
-@@ -1341,6 +1583,14 @@ static int airoc_init(const struct device *dev)
+@@ -1341,6 +1561,14 @@ static int airoc_init(const struct device *dev)
  		return ret;
  	}
  
@@ -630,7 +641,7 @@ index 447ab9e9093..bce1f0f0307 100644
  #ifdef CONFIG_WIFI_NM_WPA_SUPPLICANT
  	data->assoc_info.req_ies = whd_mem_malloc(AIROC_WIFI_ASSOC_INFO_MAX_SIZE);
  	data->assoc_info.resp_ies = whd_mem_malloc(AIROC_WIFI_ASSOC_INFO_MAX_SIZE);
-@@ -2552,6 +2802,12 @@ NET_DEVICE_DT_INST_DEFINE(0, airoc_init, NULL, &airoc_wifi_data, &airoc_wifi_con
+@@ -2552,6 +2780,12 @@ NET_DEVICE_DT_INST_DEFINE(0, airoc_init, NULL, &airoc_wifi_data, &airoc_wifi_con
  			  CONFIG_WIFI_INIT_PRIORITY, &airoc_api, ETHERNET_L2,
  			  NET_L2_GET_CTX_TYPE(ETHERNET_L2), WHD_LINK_MTU);
  
