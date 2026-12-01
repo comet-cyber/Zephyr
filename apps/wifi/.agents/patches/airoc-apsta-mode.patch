@@ -1,0 +1,671 @@
+diff --git a/drivers/wifi/infineon/Kconfig.airoc b/drivers/wifi/infineon/Kconfig.airoc
+index 4066c372926..6a046ce8a46 100644
+--- a/drivers/wifi/infineon/Kconfig.airoc
++++ b/drivers/wifi/infineon/Kconfig.airoc
+@@ -70,6 +70,16 @@ config IFX_WIFI_SOFTAP_SUPPORT
+ 	help
+ 	  Enable WiFi SoftAP support in the driver
+ 
++config AIROC_WIFI_AP_STA_MODE
++	bool "Enable simultaneous STA and AP mode"
++	default y if WIFI_USAGE_MODE_STA_AP
++	depends on WIFI_NM
++	depends on !WIFI_NM_WPA_SUPPLICANT
++	help
++	  Enable simultaneous Station (STA) and SoftAP (AP) operation on
++	  separate Zephyr network interfaces backed by WHD primary and
++	  secondary interfaces.
++
+ config AIROC_WIFI_CUSTOM
+ 	bool "Custom CYW43xx device/module"
+ 	help
+diff --git a/drivers/wifi/infineon/airoc_wifi.c b/drivers/wifi/infineon/airoc_wifi.c
+index 447ab9e9093..bce1f0f0307 100644
+--- a/drivers/wifi/infineon/airoc_wifi.c
++++ b/drivers/wifi/infineon/airoc_wifi.c
+@@ -72,6 +72,10 @@ static uint16_t ap_event_handler_index = 0xFF;
+ /* Use global iface pointer to support any Ethernet driver */
+ /* necessary for wifi callback functions */
+ static struct net_if *airoc_wifi_iface;
++#if defined(CONFIG_AIROC_WIFI_AP_STA_MODE)
++NET_IF_DT_INST_DECLARE(0, 1);
++#define airoc_wifi_iface_ap NET_IF_DT_INST_GET(0, 1)
++#endif
+ 
+ static whd_interface_t airoc_if;
+ static whd_interface_t airoc_sta_if;
+@@ -147,11 +151,51 @@ static struct k_thread airoc_wifi_event_thread;
+ /*
+  * AIROC Wi-Fi helper functions
+  */
++/* 公开调用 API：返回当前主 WHD 接口句柄（并发模式下保持为 STA 主接口） */
+ whd_interface_t airoc_wifi_get_whd_interface(void)
+ {
+ 	return airoc_if;
+ }
+ 
++/* 底层驱动辅助函数：判断给定的 Zephyr net_if 是否为并发模式下的 AP 副网口 */
++static inline bool airoc_is_ap_net_if(const struct net_if *iface)
++{
++#if defined(CONFIG_AIROC_WIFI_AP_STA_MODE)
++	return (iface == airoc_wifi_iface_ap);
++#else
++	ARG_UNUSED(iface);
++	return false;
++#endif
++}
++
++/* 底层驱动辅助函数：根据 Zephyr net_if 解析对应的底层 WHD 接口句柄 */
++static whd_interface_t airoc_get_whd_if_for_net_if(const struct net_if *iface)
++{
++#if defined(CONFIG_AIROC_WIFI_AP_STA_MODE)
++	if (airoc_is_ap_net_if(iface)) {
++		return airoc_ap_if;
++	}
++
++	return airoc_sta_if;
++#else
++	ARG_UNUSED(iface);
++	return airoc_if;
++#endif
++}
++
++#if defined(CONFIG_AIROC_WIFI_AP_STA_MODE)
++/* 底层驱动辅助函数：基于 STA MAC 派生唯一的单播本地管理地址作为 SoftAP MAC */
++static void airoc_derive_ap_mac(const uint8_t sta_mac[6], uint8_t ap_mac[6])
++{
++	memcpy(ap_mac, sta_mac, 6);
++	/* 清除多播位(bit0)并置位本地管理位(bit1) */
++	ap_mac[0] = (ap_mac[0] & (uint8_t)~0x01U) | 0x02U;
++	if (memcmp(ap_mac, sta_mac, 6) == 0) {
++		ap_mac[5] ^= 0x01U;
++	}
++}
++#endif
++
+ static void airoc_wifi_scan_cb_search(whd_scan_result_t **result_ptr, void *user_data,
+ 				      whd_scan_status_t status)
+ {
+@@ -447,17 +491,22 @@ static whd_result_t airoc_wifi_buffer_add_remove_at_front(whd_buffer_t *buffer,
+ 	return WHD_SUCCESS;
+ }
+ 
++/* 底层驱动回调：将 Zephyr net_pkt 按所属网口路由到对应 WHD 接口发送 */
+ static int airoc_mgmt_send(const struct device *dev, struct net_pkt *pkt)
+ {
+ 	struct airoc_wifi_data *data = dev->data;
++	whd_interface_t target_if = airoc_get_whd_if_for_net_if(net_pkt_iface(pkt));
+ 	cy_rslt_t ret;
+ 	size_t pkt_len = net_pkt_get_len(pkt);
+ 	struct net_buf *buf = NULL;
+ 
+-	/* Read the packet payload */
+-	if (net_pkt_read(pkt, data->frame_buf, pkt_len) < 0) {
+-		LOG_ERR("net_pkt_read failed");
+-		return -EIO;
++	if (target_if == NULL) {
++		return -ENETDOWN;
++	}
++
++	if (pkt_len > sizeof(data->frame_buf)) {
++		LOG_ERR("TX packet too large: %zu", pkt_len);
++		return -EMSGSIZE;
+ 	}
+ 
+ 	/* Allocate Network Buffer from pool with Packet Length + Data Header */
+@@ -470,11 +519,27 @@ static int airoc_mgmt_send(const struct device *dev, struct net_pkt *pkt)
+ 	/* Reserve the buffer Headroom for WHD Data header */
+ 	net_buf_reserve(buf, sizeof(data_header_t));
+ 
++#if defined(CONFIG_AIROC_WIFI_AP_STA_MODE)
++	k_mutex_lock(&data->tx_lock, K_FOREVER);
++#endif
++	/* Read the packet payload */
++	if (net_pkt_read(pkt, data->frame_buf, pkt_len) < 0) {
++#if defined(CONFIG_AIROC_WIFI_AP_STA_MODE)
++		k_mutex_unlock(&data->tx_lock);
++#endif
++		airoc_wifi_buffer_release((whd_buffer_t)buf, WHD_NETWORK_TX);
++		LOG_ERR("net_pkt_read failed");
++		return -EIO;
++	}
++
+ 	/* Copy the buffer to network Buffer pointer */
+ 	(void)memcpy(buf->data, data->frame_buf, pkt_len);
++#if defined(CONFIG_AIROC_WIFI_AP_STA_MODE)
++	k_mutex_unlock(&data->tx_lock);
++#endif
+ 
+ 	/* Call WHD API to send out the Packet */
+-	ret = whd_network_send_ethernet_data(airoc_if, (void *)buf);
++	ret = whd_network_send_ethernet_data(target_if, (void *)buf);
+ 	if (ret != CY_RSLT_SUCCESS) {
+ 		LOG_ERR("whd_network_send_ethernet_data failed");
+ 		/* WHD does not consume the buffer on a synchronous failure, so
+@@ -495,16 +560,24 @@ static int airoc_mgmt_send(const struct device *dev, struct net_pkt *pkt)
+ 	return 0;
+ }
+ 
++/* 底层驱动回调：将 WHD 收到的以太网帧按来源 WHD 接口分流至对应 Zephyr net_if */
+ static void airoc_wifi_network_process_ethernet_data(whd_interface_t interface, whd_buffer_t buffer)
+ {
+ 	struct net_pkt *pkt;
++	struct net_if *target_iface = airoc_wifi_iface;
+ 	uint8_t *data = whd_buffer_get_current_piece_data_pointer(interface->whd_driver, buffer);
+ 	uint32_t len = whd_buffer_get_current_piece_size(interface->whd_driver, buffer);
+ 	bool net_pkt_unref_flag = false;
+ 
+-	if ((airoc_wifi_iface != NULL) && net_if_flag_is_set(airoc_wifi_iface, NET_IF_UP)) {
++#if defined(CONFIG_AIROC_WIFI_AP_STA_MODE)
++	if ((airoc_ap_if != NULL) && (interface == airoc_ap_if)) {
++		target_iface = airoc_wifi_iface_ap;
++	}
++#endif
++
++	if ((target_iface != NULL) && net_if_flag_is_set(target_iface, NET_IF_UP)) {
+ 
+-		pkt = net_pkt_rx_alloc_with_buffer(airoc_wifi_iface, len, NET_AF_UNSPEC, 0,
++		pkt = net_pkt_rx_alloc_with_buffer(target_iface, len, NET_AF_UNSPEC, 0,
+ 						   K_NO_WAIT);
+ 
+ 		if (pkt != NULL) {
+@@ -513,7 +586,7 @@ static void airoc_wifi_network_process_ethernet_data(whd_interface_t interface,
+ 				net_pkt_unref_flag = true;
+ 			}
+ 
+-			if ((net_pkt_unref_flag) || (net_recv_data(airoc_wifi_iface, pkt) < 0)) {
++			if ((net_pkt_unref_flag) || (net_recv_data(target_iface, pkt) < 0)) {
+ 				LOG_ERR("Failed to push received data");
+ 				net_pkt_unref_flag = true;
+ 			}
+@@ -545,21 +618,25 @@ static enum ethernet_hw_caps airoc_get_capabilities(const struct device *dev __u
+ }
+ 
+ static int airoc_set_config(const struct device *dev __unused,
+-			    struct net_if *iface __unused,
++			    struct net_if *iface,
+ 			    enum ethernet_config_type type,
+ 			    const struct ethernet_config *config)
+ {
++	whd_interface_t target_if = airoc_get_whd_if_for_net_if(iface);
+ 	whd_mac_t whd_mac_addr;
+ 
+ 	switch (type) {
+ 	case ETHERNET_CONFIG_TYPE_FILTER:
++		if (target_if == NULL) {
++			return -ENETDOWN;
++		}
+ 		for (int i = 0; i < WHD_ETHER_ADDR_LEN; i++) {
+ 			whd_mac_addr.octet[i] = config->filter.mac_address.addr[i];
+ 		}
+ 		if (config->filter.set) {
+-			whd_wifi_register_multicast_address(airoc_if, &whd_mac_addr);
++			whd_wifi_register_multicast_address(target_if, &whd_mac_addr);
+ 		} else {
+-			whd_wifi_unregister_multicast_address(airoc_if, &whd_mac_addr);
++			whd_wifi_unregister_multicast_address(target_if, &whd_mac_addr);
+ 		}
+ 		return 0;
+ 	default:
+@@ -798,17 +875,52 @@ static void airoc_event_task(void)
+ 		}
+ #endif
+ #endif
+-		switch ((whd_event_num_t)event_header.event_type) {
+-		case WLC_E_LINK:
+-			break;
++		if (!airoc_event.is_ap_event) {
++			switch ((whd_event_num_t)event_header.event_type) {
++			case WLC_E_LINK:
++				break;
+ 
+-		case WLC_E_DEAUTH_IND:
+-		case WLC_E_DISASSOC_IND:
+-			net_if_dormant_on(airoc_wifi_iface);
+-			break;
++			case WLC_E_DEAUTH_IND:
++			case WLC_E_DISASSOC_IND:
++				airoc_wifi_data.is_sta_connected = false;
++				if (airoc_wifi_iface != NULL) {
++					net_if_dormant_on(airoc_wifi_iface);
++				}
++				break;
+ 
+-		default:
+-			break;
++			default:
++				break;
++			}
++		} else {
++			struct net_if *ap_target_iface = airoc_wifi_iface;
++			struct wifi_ap_sta_info sta_info = {0};
++
++#if defined(CONFIG_AIROC_WIFI_AP_STA_MODE)
++			ap_target_iface = airoc_wifi_iface_ap;
++#endif
++			memcpy(sta_info.mac, event_header.addr.octet, WIFI_MAC_ADDR_LEN);
++			sta_info.mac_length = WIFI_MAC_ADDR_LEN;
++
++			switch ((whd_event_num_t)event_header.event_type) {
++			case WLC_E_ASSOC_IND:
++			case WLC_E_REASSOC_IND:
++				if (ap_target_iface != NULL) {
++					wifi_mgmt_raise_ap_sta_connected_event(ap_target_iface,
++									       &sta_info);
++				}
++				break;
++
++			case WLC_E_DEAUTH_IND:
++			case WLC_E_DISASSOC_IND:
++				if (ap_target_iface != NULL) {
++					wifi_mgmt_raise_ap_sta_disconnected_event(ap_target_iface,
++										  &sta_info);
++				}
++				break;
++
++			default:
++				break;
++			}
+ 		}
+ 		if (airoc_event.whd_event_data) {
+ 			if (airoc_event.whd_event_data->event_header) {
+@@ -822,15 +934,55 @@ static void airoc_event_task(void)
+ 	}
+ }
+ 
++/* 底层驱动回调：初始化 Zephyr STA/AP 网络接口并向 WIFI_NM 注册角色 */
+ static void airoc_mgmt_init(struct net_if *iface)
+ {
+ 	const struct device *dev = net_if_get_device(iface);
+ 	struct airoc_wifi_data *data = dev->data;
++#if defined(CONFIG_AIROC_WIFI_AP_STA_MODE)
++	struct wifi_nm_instance *nm = wifi_nm_get_instance("airoc_wifi_nm");
++#endif
+ 
+ 	net_eth_set_if_type_wifi(iface);
++
++#if defined(CONFIG_AIROC_WIFI_AP_STA_MODE)
++	if (airoc_is_ap_net_if(iface)) {
++		/* 确保先获取 STA 基底 MAC，再派生独立 SoftAP MAC */
++		if ((data->mac_addr[0] == 0U) && (data->mac_addr[1] == 0U) &&
++		    (data->mac_addr[2] == 0U) && (data->mac_addr[3] == 0U) &&
++		    (data->mac_addr[4] == 0U) && (data->mac_addr[5] == 0U) &&
++		    (airoc_sta_if != NULL)) {
++			if (whd_wifi_get_mac_address(airoc_sta_if, &airoc_sta_if->mac_addr) ==
++			    WHD_SUCCESS) {
++				(void)memcpy(&data->mac_addr, &airoc_sta_if->mac_addr,
++					     sizeof(airoc_sta_if->mac_addr));
++			}
++		}
++
++		airoc_derive_ap_mac(data->mac_addr, data->ap_mac_addr);
++		data->ap_iface = iface;
++
++		if (nm != NULL) {
++			wifi_nm_register_mgd_type_iface(nm, WIFI_TYPE_SAP, iface);
++		}
++
++		if (net_if_set_link_addr(iface, data->ap_mac_addr, 6, NET_LINK_ETHERNET)) {
++			LOG_ERR("Failed to set AP link addr");
++		}
++
++		ethernet_init(iface);
++		net_if_dormant_on(iface);
++		return;
++	}
++#endif
++
+ 	data->iface = iface;
+ 	airoc_wifi_iface = iface;
+-#ifdef CONFIG_WIFI_NM_WPA_SUPPLICANT
++#if defined(CONFIG_AIROC_WIFI_AP_STA_MODE)
++	if (nm != NULL) {
++		wifi_nm_register_mgd_type_iface(nm, WIFI_TYPE_STA, iface);
++	}
++#elif defined(CONFIG_WIFI_NM_WPA_SUPPLICANT)
+ 	wifi_nm_register_mgd_type_iface(wifi_nm_get_instance("wifi_supplicant"), WIFI_TYPE_STA,
+ 					iface);
+ #endif
+@@ -897,6 +1049,7 @@ static bool is_invalid_security(int security, uint8_t psk_length)
+ 	return ((security == WIFI_SECURITY_TYPE_NONE) && (psk_length > 0));
+ }
+ 
++/* 底层驱动回调：发起 STA 关联请求（并发模式下仅允许在 STA 网口调用） */
+ static int airoc_mgmt_connect(const struct device *dev,
+ 			      struct net_if *iface,
+ 			      struct wifi_connect_req_params *params)
+@@ -910,6 +1063,13 @@ static int airoc_mgmt_connect(const struct device *dev,
+ 	const uint8_t *security_key;
+ 	uint8_t key_length;
+ 
++#if defined(CONFIG_AIROC_WIFI_AP_STA_MODE)
++	if (airoc_is_ap_net_if(iface)) {
++		LOG_ERR("STA connect is not supported on AP interface");
++		return -ENOTSUP;
++	}
++#endif
++
+ 	if (k_sem_take(&data->sema_common, K_MSEC(AIROC_WIFI_WAIT_SEMA_MS)) != 0) {
+ 		return -EAGAIN;
+ 	}
+@@ -920,11 +1080,13 @@ static int airoc_mgmt_connect(const struct device *dev,
+ 		goto error;
+ 	}
+ 
++#if !defined(CONFIG_AIROC_WIFI_AP_STA_MODE)
+ 	if (data->is_ap_up) {
+ 		LOG_ERR("Network interface is busy AP. Please first disable AP.");
+ 		ret = -EBUSY;
+ 		goto error;
+ 	}
++#endif
+ 
+ 	usr_result.SSID.length = params->ssid_length;
+ 	memcpy(usr_result.SSID.value, params->ssid, params->ssid_length);
+@@ -997,11 +1159,19 @@ error:
+ 	return ret;
+ }
+ 
++/* 底层驱动回调：断开 STA 连接（并发模式下仅允许在 STA 网口调用） */
+ static int airoc_mgmt_disconnect(const struct device *dev, struct net_if *iface)
+ {
+ 	int ret = 0;
+ 	struct airoc_wifi_data *data = (struct airoc_wifi_data *)dev->data;
+ 
++#if defined(CONFIG_AIROC_WIFI_AP_STA_MODE)
++	if (airoc_is_ap_net_if(iface)) {
++		LOG_ERR("STA disconnect is not supported on AP interface");
++		return -ENOTSUP;
++	}
++#endif
++
+ 	if (k_sem_take(&data->sema_common, K_MSEC(AIROC_WIFI_WAIT_SEMA_MS)) != 0) {
+ 		return -EAGAIN;
+ 	}
+@@ -1052,6 +1222,7 @@ static void *airoc_wifi_ap_link_events_handler(whd_interface_t ifp,
+ 	return NULL;
+ }
+ 
++/* 底层驱动回调：启用 SoftAP（并发模式下在独立 AP 副网口上与 STA 同时运行） */
+ static int airoc_mgmt_ap_enable(const struct device *dev,
+ 				struct net_if *iface,
+ 				struct wifi_connect_req_params *params)
+@@ -1060,17 +1231,27 @@ static int airoc_mgmt_ap_enable(const struct device *dev,
+ 	whd_security_t security;
+ 	whd_ssid_t ssid;
+ 	uint16_t chanspec;
++	uint8_t channel = params->channel;
+ 	int ret = 0;
+ 
++#if defined(CONFIG_AIROC_WIFI_AP_STA_MODE)
++	if (!airoc_is_ap_net_if(iface)) {
++		LOG_ERR("AP enable is only supported on AP interface");
++		return -ENOTSUP;
++	}
++#endif
++
+ 	if (k_sem_take(&data->sema_common, K_MSEC(AIROC_WIFI_WAIT_SEMA_MS)) != 0) {
+ 		return -EAGAIN;
+ 	}
+ 
++#if !defined(CONFIG_AIROC_WIFI_AP_STA_MODE)
+ 	if (data->is_sta_connected) {
+ 		LOG_ERR("Network interface is busy in STA mode. Please first disconnect STA.");
+ 		ret = -EBUSY;
+ 		goto error;
+ 	}
++#endif
+ 
+ 	if (data->is_ap_up) {
+ 		LOG_ERR("Already AP is on - first disable");
+@@ -1079,7 +1260,14 @@ static int airoc_mgmt_ap_enable(const struct device *dev,
+ 	}
+ 
+ 	if (!data->second_interface_init) {
+-		if (whd_add_secondary_interface(data->whd_drv, NULL, &airoc_ap_if) !=
++		whd_mac_t *ap_mac_ptr = NULL;
++#if defined(CONFIG_AIROC_WIFI_AP_STA_MODE)
++		whd_mac_t ap_mac;
++
++		memcpy(ap_mac.octet, data->ap_mac_addr, sizeof(ap_mac.octet));
++		ap_mac_ptr = &ap_mac;
++#endif
++		if (whd_add_secondary_interface(data->whd_drv, ap_mac_ptr, &airoc_ap_if) !=
+ 		    CY_RSLT_SUCCESS) {
+ 			LOG_ERR("Error Unable to bring up the whd secondary interface");
+ 			ret = -EAGAIN;
+@@ -1091,17 +1279,35 @@ static int airoc_mgmt_ap_enable(const struct device *dev,
+ 	ssid.length = params->ssid_length;
+ 	memcpy(ssid.value, params->ssid, ssid.length);
+ 
++#if defined(CONFIG_AIROC_WIFI_AP_STA_MODE)
++	if (data->is_sta_connected && (airoc_sta_if != NULL)) {
++		int sta_channel = 0;
++
++		if (whd_wifi_get_channel(airoc_sta_if, &sta_channel) == WHD_SUCCESS &&
++		    sta_channel > 0) {
++			if ((channel == WIFI_CHANNEL_ANY) || (channel == 0U)) {
++				channel = (uint8_t)sta_channel;
++				LOG_INF("AP-STA mode: aligning AP channel to STA channel %u",
++					channel);
++			} else if (channel != (uint8_t)sta_channel) {
++				LOG_WRN("AP-STA mode: AP channel %u differs from STA channel %d",
++					channel, sta_channel);
++			}
++		}
++	}
++#endif
++
+ 	/* make sure to set valid channels for 2G and 5G:
+ 	 * - 2G channels from 1 to 11,
+ 	 * - 5G channels from 36 to 165
+ 	 */
+-	if ((params->channel > 0) && (params->channel < 12)) {
+-		chanspec = params->channel | GET_C_VAR(airoc_ap_if->whd_driver, CHANSPEC_BAND_2G);
+-	} else if ((params->channel > 35) && (params->channel < 166)) {
+-		chanspec = params->channel | GET_C_VAR(airoc_ap_if->whd_driver, CHANSPEC_BAND_5G);
++	if ((channel > 0) && (channel < 12)) {
++		chanspec = channel | GET_C_VAR(airoc_ap_if->whd_driver, CHANSPEC_BAND_2G);
++	} else if ((channel > 35) && (channel < 166)) {
++		chanspec = channel | GET_C_VAR(airoc_ap_if->whd_driver, CHANSPEC_BAND_5G);
+ 	} else {
+ 		chanspec = 1 | GET_C_VAR(airoc_ap_if->whd_driver, CHANSPEC_BAND_2G);
+-		LOG_WRN("Discard of setting unsupported channel: %u (will set 1)", params->channel);
++		LOG_WRN("Discard of setting unsupported channel: %u (will set 1)", channel);
+ 	}
+ 
+ 	switch (params->bandwidth) {
+@@ -1132,6 +1338,7 @@ static int airoc_mgmt_ap_enable(const struct device *dev,
+ 		security = WHD_SECURITY_WPA3_SAE;
+ 		break;
+ 	default:
++		ret = -ENOTSUP;
+ 		goto error;
+ 	}
+ 
+@@ -1158,10 +1365,13 @@ static int airoc_mgmt_ap_enable(const struct device *dev,
+ 	}
+ 
+ 	data->is_ap_up = true;
++#if !defined(CONFIG_AIROC_WIFI_AP_STA_MODE)
+ 	airoc_if = airoc_ap_if;
++#endif
+ 	net_if_dormant_off(iface);
+ error:
+-
++	wifi_mgmt_raise_ap_enable_result_event(iface, (ret == 0) ? WIFI_STATUS_AP_SUCCESS
++								 : WIFI_STATUS_AP_FAIL);
+ 	k_sem_give(&data->sema_common);
+ 	return ret;
+ }
+@@ -1190,15 +1400,28 @@ static int airoc_mgmt_wifi_stats(const struct device *dev,
+ }
+ #endif
+ 
++/* 底层驱动回调：关闭 SoftAP（并发模式下仅作用于 AP 副网口，不影响 STA） */
+ static int airoc_mgmt_ap_disable(const struct device *dev, struct net_if *iface)
+ {
+ 	cy_rslt_t whd_ret;
+ 	struct airoc_wifi_data *data = dev->data;
+ 
++#if defined(CONFIG_AIROC_WIFI_AP_STA_MODE)
++	if (!airoc_is_ap_net_if(iface)) {
++		LOG_ERR("AP disable is only supported on AP interface");
++		return -ENOTSUP;
++	}
++#endif
++
+ 	if (k_sem_take(&data->sema_common, K_MSEC(AIROC_WIFI_WAIT_SEMA_MS)) != 0) {
+ 		return -EAGAIN;
+ 	}
+ 
++	if (!data->is_ap_up || (airoc_ap_if == NULL)) {
++		k_sem_give(&data->sema_common);
++		return -EALREADY;
++	}
++
+ 	if (whd_wifi_deregister_event_handler(airoc_ap_if, ap_event_handler_index)) {
+ 		LOG_ERR("Can't whd_wifi_deregister_event_handler");
+ 	}
+@@ -1206,12 +1429,17 @@ static int airoc_mgmt_ap_disable(const struct device *dev, struct net_if *iface)
+ 	whd_ret = whd_wifi_stop_ap(airoc_ap_if);
+ 	if (whd_ret == CY_RSLT_SUCCESS) {
+ 		data->is_ap_up = false;
++#if !defined(CONFIG_AIROC_WIFI_AP_STA_MODE)
+ 		airoc_if = airoc_sta_if;
++#endif
+ 		net_if_dormant_on(iface);
+ 	} else {
+ 		LOG_ERR("Can't stop wifi ap: %u", whd_ret);
+ 	}
+ 
++	wifi_mgmt_raise_ap_disable_result_event(iface, (whd_ret == CY_RSLT_SUCCESS)
++							       ? WIFI_STATUS_AP_SUCCESS
++							       : WIFI_STATUS_AP_FAIL);
+ 	k_sem_give(&data->sema_common);
+ 
+ 	if (whd_ret != CY_RSLT_SUCCESS) {
+@@ -1221,26 +1449,40 @@ static int airoc_mgmt_ap_disable(const struct device *dev, struct net_if *iface)
+ 	return 0;
+ }
+ 
++/* 底层驱动回调：按查询网口返回对应 STA 或 SoftAP 的实时状态 */
+ static int airoc_iface_status(const struct device *dev,
+-			      struct net_if *iface __unused,
++			      struct net_if *iface,
+ 			      struct wifi_iface_status *status)
+ {
+ 	struct airoc_wifi_data *data = dev->data;
++	whd_interface_t target_if = airoc_get_whd_if_for_net_if(iface);
+ 	whd_result_t result;
+ 	wl_bss_info_t bss_info;
+ 	whd_security_t security_info = 0;
+ 	uint32_t wpa_data_rate_value = 0;
+ 	uint32_t join_status;
+ 
+-	if (airoc_if == NULL) {
+-		return -ENOTSUP;
++#if defined(CONFIG_AIROC_WIFI_AP_STA_MODE)
++	if (airoc_is_ap_net_if(iface)) {
++		status->iface_mode = WIFI_MODE_AP;
++		if (!data->is_ap_up || (target_if == NULL)) {
++			status->state = WIFI_STATE_DISCONNECTED;
++			return 0;
++		}
++	} else {
++		status->iface_mode = data->is_sta_connected ? WIFI_MODE_INFRA : WIFI_MODE_UNKNOWN;
+ 	}
+-
++#else
+ 	status->iface_mode =
+ 		(data->is_ap_up ? WIFI_MODE_AP
+ 				: (data->is_sta_connected ? WIFI_MODE_INFRA : WIFI_MODE_UNKNOWN));
++#endif
++
++	if (target_if == NULL) {
++		return -ENOTSUP;
++	}
+ 
+-	join_status = whd_wifi_is_ready_to_transceive(airoc_if);
++	join_status = whd_wifi_is_ready_to_transceive(target_if);
+ 
+ 	if (join_status == WHD_SUCCESS) {
+ 		status->state = WIFI_STATE_COMPLETED;
+@@ -1252,12 +1494,12 @@ static int airoc_iface_status(const struct device *dev,
+ 		status->state = WIFI_STATE_DISCONNECTED;
+ 	}
+ 
+-	result = whd_wifi_get_ap_info(airoc_if, &bss_info, &security_info);
++	result = whd_wifi_get_ap_info(target_if, &bss_info, &security_info);
+ 
+ 	if (result == WHD_SUCCESS) {
+ 		memcpy(&(status->bssid[0]), &(bss_info.BSSID), sizeof(whd_mac_t));
+ 
+-		whd_wifi_get_channel(airoc_if, (int *)&status->channel);
++		whd_wifi_get_channel(target_if, (int *)&status->channel);
+ 
+ 		status->band = (status->channel <= CH_MAX_2G_CHANNEL) ? WIFI_FREQ_BAND_2_4_GHZ
+ 								      : WIFI_FREQ_BAND_5_GHZ;
+@@ -1275,7 +1517,7 @@ static int airoc_iface_status(const struct device *dev,
+ 		status->twt_capable = false;
+ 	}
+ 
+-	whd_wifi_get_ioctl_value(airoc_if, WLC_GET_RATE, &wpa_data_rate_value);
++	whd_wifi_get_ioctl_value(target_if, WLC_GET_RATE, &wpa_data_rate_value);
+ 	status->current_phy_tx_rate = wpa_data_rate_value;
+ 
+ 	/* Unbelievably, this appears to be the only way to determine the phy mode with
+@@ -1341,6 +1583,14 @@ static int airoc_init(const struct device *dev)
+ 		return ret;
+ 	}
+ 
++#if defined(CONFIG_AIROC_WIFI_AP_STA_MODE)
++	ret = k_mutex_init(&data->tx_lock);
++	if (ret != 0) {
++		LOG_ERR("k_mutex_init(tx_lock) failure");
++		return ret;
++	}
++#endif
++
+ #ifdef CONFIG_WIFI_NM_WPA_SUPPLICANT
+ 	data->assoc_info.req_ies = whd_mem_malloc(AIROC_WIFI_ASSOC_INFO_MAX_SIZE);
+ 	data->assoc_info.resp_ies = whd_mem_malloc(AIROC_WIFI_ASSOC_INFO_MAX_SIZE);
+@@ -2552,6 +2802,12 @@ NET_DEVICE_DT_INST_DEFINE(0, airoc_init, NULL, &airoc_wifi_data, &airoc_wifi_con
+ 			  CONFIG_WIFI_INIT_PRIORITY, &airoc_api, ETHERNET_L2,
+ 			  NET_L2_GET_CTX_TYPE(ETHERNET_L2), WHD_LINK_MTU);
+ 
++#if defined(CONFIG_AIROC_WIFI_AP_STA_MODE)
++NET_DEVICE_DT_INST_ADD_IFACE(0, ETHERNET_L2, NET_L2_GET_CTX_TYPE(ETHERNET_L2), WHD_LINK_MTU, 1);
++
++DEFINE_WIFI_NM_INSTANCE(airoc_wifi_nm, &airoc_wifi_mgmt);
++#endif
++
+ CONNECTIVITY_WIFI_MGMT_BIND(Z_DEVICE_DT_DEV_ID(DT_DRV_INST(0)));
+ #else
+ NET_DEVICE_INIT_INSTANCE(airoc_wifi_sta, "wlan0", 0, airoc_init, NULL, &airoc_wifi_data,
+diff --git a/drivers/wifi/infineon/airoc_wifi.h b/drivers/wifi/infineon/airoc_wifi.h
+index 0ae45e80bc6..1d1711c3765 100644
+--- a/drivers/wifi/infineon/airoc_wifi.h
++++ b/drivers/wifi/infineon/airoc_wifi.h
+@@ -19,6 +19,9 @@
+ #endif
+ 
+ #include <cy_utils.h>
++#if defined(CONFIG_AIROC_WIFI_AP_STA_MODE)
++#include <zephyr/net/wifi_nm.h>
++#endif
+ #ifdef CONFIG_WIFI_NM_WPA_SUPPLICANT
+ #include <driver.h>
+ #include <driver_zephyr.h>
+@@ -68,6 +71,11 @@ struct airoc_wifi_data {
+ 	uint8_t prev_irq_state;
+ #endif
+ 	struct net_if *iface;
++#if defined(CONFIG_AIROC_WIFI_AP_STA_MODE)
++	struct net_if *ap_iface;
++	uint8_t ap_mac_addr[6];
++	struct k_mutex tx_lock;
++#endif
+ 	bool second_interface_init;
+ 	bool is_ap_up;
+ 	bool is_sta_connected;
